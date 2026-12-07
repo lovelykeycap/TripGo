@@ -21,6 +21,7 @@ func TestFinish(t *testing.T) {
 	repositoryErr := errors.New("database unavailable")
 	historyErr := errors.New("history insert failed")
 	commitErr := errors.New("commit failed")
+	publishErr := errors.New("Kafka unavailable")
 	tests := []struct {
 		name       string
 		completed  bool
@@ -28,6 +29,7 @@ func TestFinish(t *testing.T) {
 		finishErr  error
 		historyErr error
 		commitErr  error
+		publishErr error
 		wantErr    error
 	}{
 		{name: "success"},
@@ -38,6 +40,7 @@ func TestFinish(t *testing.T) {
 		{name: "update error", finishErr: repositoryErr, wantErr: repositoryErr},
 		{name: "history error", historyErr: historyErr, wantErr: historyErr},
 		{name: "commit error", commitErr: commitErr, wantErr: commitErr},
+		{name: "publish error", publishErr: publishErr},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -46,6 +49,8 @@ func TestFinish(t *testing.T) {
 			history := NewMocktripHistoryRepository(ctrl)
 			tx := NewMocktxManager(ctrl)
 			metrics := NewMocktripMetrics(ctrl)
+			publisher := NewMocktripCompletedPublisher(ctrl)
+			stream := NewMockpositionStream(ctrl)
 			at := time.Date(2026, time.November, 6, 12, 0, 0, 0, time.UTC)
 			original, err := domaintrip.New(uuid.New(), uuid.New(), domaintrip.Coordinates{}, domaintrip.Coordinates{}, 500, at)
 			if err != nil {
@@ -58,13 +63,16 @@ func TestFinish(t *testing.T) {
 			}
 			repo.EXPECT().Get(gomock.Any(), original.ID).Return(original, tt.getErr)
 			var saved domaintrip.Trip
+			var committed bool
 			if tt.getErr == nil && !tt.completed {
+				stream.EXPECT().Lock(gomock.Any(), original.ID).Return(func() {}, nil)
 				txCtx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, fn func(context.Context) error) error {
 					if err := fn(txCtx); err != nil {
 						return err
 					}
+					committed = tt.commitErr == nil
 					return tt.commitErr
 				})
 				update := repo.EXPECT().Finish(txCtx, gomock.Any()).DoAndReturn(func(_ context.Context, value domaintrip.Trip) error {
@@ -96,9 +104,22 @@ func TestFinish(t *testing.T) {
 				}
 				if tt.wantErr == nil {
 					metrics.EXPECT().RecordCompleted(gomock.Any())
+					closed := stream.EXPECT().Finish(original.ID).Do(func(uuid.UUID) {
+						if !committed {
+							t.Error("position stream closed before commit")
+						}
+					})
+					publisher.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).After(closed).DoAndReturn(
+						func(_ context.Context, trip domaintrip.Trip) error {
+							if !committed || !reflect.DeepEqual(trip, saved) {
+								t.Errorf("publish before commit or with a different trip: %+v", trip)
+							}
+							return tt.publishErr
+						},
+					)
 				}
 			}
-			usecase := finish.New(repo, history, tx, noop.NewTracerProvider().Tracer("test"), slog.New(slog.NewJSONHandler(io.Discard, nil)), metrics)
+			usecase := finish.New(repo, history, tx, noop.NewTracerProvider().Tracer("test"), slog.New(slog.NewJSONHandler(io.Discard, nil)), metrics, publisher, stream)
 
 			got, err := usecase.Finish(t.Context(), original.ID)
 			if !errors.Is(err, tt.wantErr) {

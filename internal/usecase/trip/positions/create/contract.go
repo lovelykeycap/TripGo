@@ -30,3 +30,8 @@ type positionMetrics interface {
 type positionRequestCanceler interface {
 	Cancel(tripID uuid.UUID)
 }
+
+type positionStream interface {
+	Lock(ctx context.Context, tripID uuid.UUID) (func(), error)
+	Publish(position domaintrip.Position)
+}

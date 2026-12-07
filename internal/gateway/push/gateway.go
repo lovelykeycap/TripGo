@@ -1,109 +1,81 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/propagation"
-	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/lovelykeycap/TripGo/internal/generated/push/v1"
+	"github.com/lovelykeycap/TripGo/internal/grpc/tracecontext"
 )
 
 type Gateway struct {
-	endpoint string
-	client   *http.Client
+	conn     *grpc.ClientConn
+	client   pushv1.PushServiceClient
+	timeout  time.Duration
 	tracer   trace.Tracer
+	duration metric.Float64Histogram
 }
 
-type StatusError struct {
-	StatusCode int
-}
-
-func (e *StatusError) Error() string {
-	return fmt.Sprintf("push service returned HTTP %d", e.StatusCode)
-}
-
-type positionRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID uuid.UUID         `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data"`
-}
-
-func New(baseURL string, timeout time.Duration, tracer trace.Tracer) (*Gateway, error) {
-	endpoint, err := url.Parse(baseURL)
+func New(addr string, timeout time.Duration, tracer trace.Tracer, meter metric.Meter) (*Gateway, error) {
+	duration, err := meter.Float64Histogram("rpc.client.duration", metric.WithUnit("s"))
 	if err != nil {
-		return nil, fmt.Errorf("parse push service URL: %w", err)
-	}
-	if (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Hostname() == "" {
-		return nil, errors.New("push service URL must be an absolute HTTP or HTTPS URL")
+		return nil, fmt.Errorf("create gRPC client duration histogram: %w", err)
 	}
 
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry())
+	if err != nil {
+		return nil, fmt.Errorf("create Push Service connection: %w", err)
+	}
 	return &Gateway{
-		endpoint: endpoint.JoinPath("api", "v1", "push").String(),
-		tracer:   tracer,
-		client: &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				Proxy:             http.ProxyFromEnvironment,
-				ForceAttemptHTTP2: true,
-				IdleConnTimeout:   90 * time.Second,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		conn: conn, client: pushv1.NewPushServiceClient(conn), timeout: timeout,
+		tracer: tracer, duration: duration,
 	}, nil
 }
 
-func (g *Gateway) Close() {
-	g.client.CloseIdleConnections()
+func (g *Gateway) Close() error {
+	if err := g.conn.Close(); err != nil {
+		return fmt.Errorf("close Push Service connection: %w", err)
+	}
+	return nil
 }
 
 func (g *Gateway) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID) error {
-	body, err := json.Marshal(positionRequest{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID,
-		Kind:        "REQUEST_POSITION",
-		Data:        map[string]string{"trip_id": tripID.String()},
-	})
-	if err != nil {
-		return fmt.Errorf("encode push request: %w", err)
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, g.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build push request: %w", err)
-	}
-	request.Header.Set("Content-Type", "application/json")
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
 
-	ctx, span := g.tracer.Start(ctx, "POST /api/v1/push",
-		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(semconv.HTTPRequestMethodPost, semconv.ServerAddress(request.URL.Hostname())),
-	)
+	method := strings.TrimPrefix(pushv1.PushService_SendPush_FullMethodName, "/")
+	methodAttr := attribute.String("rpc.method", method)
+	ctx, span := g.tracer.Start(ctx, method, trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("rpc.system", "grpc"), methodAttr))
 	defer span.End()
-	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(request.Header))
 
-	response, err := g.client.Do(request.WithContext(ctx))
+	request := &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+		Data:        map[string]string{"trip_id": tripID.String()},
+	}
+	started := time.Now()
+	_, err := g.client.SendPush(tracecontext.Inject(ctx), request)
+	code := status.Code(err)
+	codeAttr := attribute.Int64("rpc.grpc.status_code", int64(code))
+	span.SetAttributes(codeAttr)
+	g.duration.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(methodAttr, codeAttr))
 	if err != nil {
 		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		span.SetStatus(codes.Error, code.String())
 		return fmt.Errorf("send push request: %w", err)
-	}
-	defer response.Body.Close()
-	span.SetAttributes(semconv.HTTPResponseStatusCode(response.StatusCode))
-
-	if response.StatusCode != http.StatusAccepted {
-		err := &StatusError{StatusCode: response.StatusCode}
-		span.SetStatus(codes.Error, err.Error())
-		return err
 	}
 	return nil
 }
