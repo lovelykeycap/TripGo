@@ -51,6 +51,14 @@ linters:
               desc: домен не знает про транспорт
             - pkg: "github.com/lovelykeycap/TripGo/internal/generated$"
               desc: домен ничего не знает про сгенерированный код
+            - pkg: "github.com/lovelykeycap/TripGo/internal/generated/"
+              desc: домен ничего не знает про сгенерированный код
+            - pkg: "github.com/lovelykeycap/TripGo/internal/grpc"
+              desc: домен не знает про транспорт gRPC
+            - pkg: google.golang.org/grpc
+              desc: домен не знает про транспорт
+            - pkg: google.golang.org/protobuf
+              desc: домен не знает про protobuf
             - pkg: github.com/go-chi/chi
               desc: домен не знает про роутер
             - pkg: github.com/jackc/pgx
@@ -65,6 +73,14 @@ linters:
           deny:
             - pkg: "github.com/lovelykeycap/TripGo/internal/generated$"
               desc: usecase не знает про сгенерированный код
+            - pkg: "github.com/lovelykeycap/TripGo/internal/generated/"
+              desc: usecase не знает про сгенерированный код
+            - pkg: "github.com/lovelykeycap/TripGo/internal/grpc"
+              desc: usecase не знает про транспорт gRPC
+            - pkg: google.golang.org/grpc
+              desc: usecase не знает про транспорт
+            - pkg: google.golang.org/protobuf
+              desc: usecase не знает про protobuf
             - pkg: net/http
               desc: usecase не знает про транспорт
             - pkg: github.com/go-chi/chi
@@ -73,9 +89,10 @@ linters:
               desc: usecase работает через интерфейсы, а не через драйвер бд
             - pkg: github.com/Masterminds/squirrel
               desc: usecase не строит SQL
-        http:
+        transport:
           files:
             - "**/internal/http/**"
+            - "**/internal/grpc/**"
           deny:
             - pkg: "github.com/lovelykeycap/TripGo/internal/infra/"
               desc: транспорт не обращается к инфраструктуре напрямую

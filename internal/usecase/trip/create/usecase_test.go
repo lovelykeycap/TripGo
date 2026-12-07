@@ -39,6 +39,7 @@ func TestCreate(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			repo := NewMocktripRepository(ctrl)
 			history := NewMocktripHistoryRepository(ctrl)
+			commands := NewMockprocessedCommandRepository(ctrl)
 			tx := NewMocktxManager(ctrl)
 			metrics := NewMocktripMetrics(ctrl)
 			input := create.Input{
@@ -77,7 +78,7 @@ func TestCreate(t *testing.T) {
 					metrics.EXPECT().RecordCreated(gomock.Any())
 				}
 			}
-			usecase := create.New(repo, history, tx, noop.NewTracerProvider().Tracer("test"), slog.New(slog.NewJSONHandler(io.Discard, nil)), metrics)
+			usecase := create.New(repo, history, commands, tx, noop.NewTracerProvider().Tracer("test"), slog.New(slog.NewJSONHandler(io.Discard, nil)), metrics)
 
 			got, err := usecase.Create(t.Context(), input)
 			if tt.invalid {

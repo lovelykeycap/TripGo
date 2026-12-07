@@ -18,6 +18,7 @@ type Usecase struct {
 	tracer       trace.Tracer
 	metrics      positionMetrics
 	canceler     positionRequestCanceler
+	stream       positionStream
 	now          func() time.Time
 }
 
@@ -28,6 +29,7 @@ func New(
 	tracer trace.Tracer,
 	metrics positionMetrics,
 	canceler positionRequestCanceler,
+	stream positionStream,
 	now func() time.Time,
 ) *Usecase {
 	return &Usecase{
@@ -37,6 +39,7 @@ func New(
 		tracer:       tracer,
 		metrics:      metrics,
 		canceler:     canceler,
+		stream:       stream,
 		now:          now,
 	}
 }
@@ -53,6 +56,23 @@ func (s *Usecase) Create(ctx context.Context, input Input) (domaintrip.Position,
 	position.RecordedAt = position.RecordedAt.UTC().Truncate(time.Microsecond)
 	position.CreatedAt = position.CreatedAt.UTC().Truncate(time.Microsecond)
 
+	saved, err := s.store(ctx, position)
+	if err != nil {
+		tracing.RecordError(span, err)
+		return domaintrip.Position{}, fmt.Errorf("create trip position: %w", err)
+	}
+	s.canceler.Cancel(position.TripID)
+	s.metrics.RecordSaved(ctx)
+	return saved, nil
+}
+
+func (s *Usecase) store(ctx context.Context, position domaintrip.Position) (domaintrip.Position, error) {
+	unlock, err := s.stream.Lock(ctx, position.TripID)
+	if err != nil {
+		return domaintrip.Position{}, err
+	}
+	defer unlock()
+
 	var saved domaintrip.Position
 	err = s.txManager.Do(ctx, func(txCtx context.Context) error {
 		if err := s.tripRepo.UpdateLastPosition(txCtx, position.TripID, position.RecordedAt, position.CreatedAt); err != nil {
@@ -63,11 +83,8 @@ func (s *Usecase) Create(ctx context.Context, input Input) (domaintrip.Position,
 		return err
 	})
 	if err != nil {
-		tracing.RecordError(span, err)
-		return domaintrip.Position{}, fmt.Errorf("create trip position: %w", err)
+		return domaintrip.Position{}, err
 	}
-
-	s.canceler.Cancel(position.TripID)
-	s.metrics.RecordSaved(ctx)
+	s.stream.Publish(saved)
 	return saved, nil
 }

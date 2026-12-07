@@ -20,7 +20,15 @@ func (cfg *Config) loadPositionConfig() error {
 	if err != nil {
 		return err
 	}
-	cfg.PushHTTPURL, err = requiredEnv("PUSH_HTTP_URL")
+	cfg.WatchPositionsBufferSize, err = positiveInt32Env("WATCH_POSITIONS_BUFFER_SIZE")
+	if err != nil {
+		return err
+	}
+	cfg.WatchPositionsWriteTimeout, err = durationEnv("WATCH_POSITIONS_WRITE_TIMEOUT")
+	if err != nil {
+		return err
+	}
+	cfg.PushGRPCAddr, err = requiredEnv("PUSH_GRPC_ADDR")
 	if err != nil {
 		return err
 	}

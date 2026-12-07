@@ -1,19 +1,21 @@
 # TripGo
 
-HTTP-сервис поездок с PostgreSQL, миграциями goose, контекстным менеджером транзакций и телеметрией OpenTelemetry.
+Сервис поездок с HTTP, gRPC, PostgreSQL и Kafka.
 
 | Метод | Путь                            | Назначение                                |
 | ----- | ------------------------------- | ----------------------------------------- |
 | POST  | `/api/v1/trips`                 | Создать поездку                           |
 | GET   | `/api/v1/trips/{tripId}`        | Получить поездку                          |
 | POST  | `/api/v1/trips/{tripId}/finish` | Завершить поездку                         |
+| POST  | `/api/v1/trips/{tripId}/positions` | Сохранить координату |
+| GET   | `/api/v1/trips/{tripId}/positions` | Получить маршрут |
 | GET   | `/health`                       | Проверить, что процесс работает           |
 | GET   | `/ready`                        | Проверить доступность БД: `200` или `503` |
 
 ## Запуск
 
-Требования: Go 1.26.3 или новее, Docker, `tripgoctl`, `make`.
-Команды выполняются из корня репозитория.
+Из корня репозитория выполните команды ниже. Для запуска нужны Go 1.26.3 или новее,
+Docker, `make` и [tripgoctl](https://github.com/course-go-autumn-2026/course-infra).
 
 ```sh
 tripgoctl cluster start
@@ -31,11 +33,9 @@ make migrate
 make run
 ```
 
-При запуске выполняется `Ping` БД; без доступного PostgreSQL сервис не стартует.
-Для остановки сервиса нажмите `Ctrl+C`. По `SIGINT` или `SIGTERM` сервис
-дожидается текущих HTTP-запросов, останавливает сканер и даёт воркерам разобрать
-очередь в пределах `SHUTDOWN_TIMEOUT`. Затем закрывает ресурсы.
-Окружение останавливается командой `tripgoctl environment stop`.
+При запуске сервис проверяет доступность PostgreSQL. По `SIGINT` или `SIGTERM`
+он закрывает подписки gRPC и завершает текущие запросы и обработку команд в
+пределах `SHUTDOWN_TIMEOUT`. Остановите окружение через `tripgoctl environment stop`.
 
 ## Переменные окружения
 
@@ -69,8 +69,8 @@ Go-программа читает переменные окружения. За
 | `OTEL_METRIC_EXPORT_INTERVAL` | `5000`                                                  | Интервал экспорта метрик, миллисекунды |
 | `OTEL_METRIC_EXPORT_TIMEOUT`  | `5000`                                                  | Таймаут экспорта метрик, миллисекунды  |
 
-`service.version` определяется по метаданным Go-сборки. Переменные следующих
-лабораторных из `.env.example` пока не используются.
+`service.version` определяется по метаданным Go-сборки. Настройки Kafka и gRPC
+собраны в блоке ЛР4 файла [`.env.example`](.env.example).
 
 ## Опрос устаревших поездок
 
@@ -78,6 +78,7 @@ Go-программа читает переменные окружения. За
 Сканер ищет активные поездки по `last_position_at`. Пока координат нет,
 он считает время от `started_at`. Воркеры отправляют `REQUEST_POSITION`
 водителям. Сохранённая координата отменяет ожидающую задачу.
+Я удалил HTTP-реализацию Push-гейтвея и использую один gRPC-клиент для всех вызовов.
 
 | Переменная | Значение | Назначение |
 | --- | --- | --- |
@@ -85,13 +86,60 @@ Go-программа читает переменные окружения. За
 | `POSITION_STALE_AFTER` | `60s` | Через сколько времени без координат запрашивать позицию |
 | `POSITION_QUEUE_SIZE` | `100` | Вместимость очереди |
 | `POSITION_WORKERS` | `4` | Число воркеров |
-| `PUSH_HTTP_URL` | Из `.env`, созданного `tripgoctl` | Адрес Push Service |
+| `PUSH_GRPC_ADDR` | Из `.env`, созданного `tripgoctl` | Адрес gRPC-сервера Push Service |
 | `PUSH_REQUEST_TIMEOUT` | `1s` | Таймаут одного запроса |
 | `SHUTDOWN_TIMEOUT` | `10s` | Общий бюджет остановки HTTP и разбора очереди |
 
 Если очередь заполнена, я пропускаю задачу, увеличиваю
 `tripgo.stale_checks{result="dropped"}` и пишу `Warn`. Если поездка остаётся
 активной и без свежих координат, сканер снова найдёт её на следующем тике.
+
+## gRPC
+
+`tripgo.trip.v1.TripService` слушает `GRPC_ADDR` (`:9091`). Включены health check и reflection.
+Контракт находится в [`trip_service.proto`](contracts/proto/trip/v1/trip_service.proto).
+
+| Метод | Назначение |
+| --- | --- |
+| `CreateTrip` | Создать поездку |
+| `GetTrip` | Получить поездку |
+| `FinishTrip` | Завершить поездку |
+| `AddPosition` | Сохранить координату |
+| `ListPositions` | Получить маршрут |
+| `WatchTripPositions` | Получать новые координаты активной поездки |
+
+| Ошибка | gRPC | HTTP |
+| --- | --- | --- |
+| Ошибка валидации | `INVALID_ARGUMENT` | `400` |
+| `ErrTripNotFound` | `NOT_FOUND` | `404` |
+| `ErrTripCompleted` | `FAILED_PRECONDITION` | `409` |
+| `ErrDriverBusy` | `ALREADY_EXISTS` | `409` |
+| Переполнение буфера или таймаут записи в поток | `RESOURCE_EXHAUSTED` | — |
+| Новая подписка при остановке сервиса | `UNAVAILABLE` | — |
+| Внутренняя ошибка | `INTERNAL` | `500` |
+
+## Kafka
+
+| Топик | Сообщение | Ключ | Заголовки |
+| --- | --- | --- | --- |
+| `trip.events.v1` | `trip.completed` | `trip_id` | `event_type`, `event_id`, `content-type: application/json` |
+| `trip.commands.v1` | `CreateTripCommand` | `driver_id` | `content-type: application/json` |
+| `trip.commands.v1.dlq` | Исходная команда | Исходный ключ | Исходные заголовки и `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at` |
+
+Producer пишет контекст трейса в `traceparent` и передаёт `tracestate`, если он задан.
+Примеры JSON лежат в [контрактах событий](contracts/events/README.md).
+
+В группе `trip-service` я коммичу оффсет после коммита поездки и `command_id`,
+распознавания дубля или подтверждения записи в DLQ. Если обработка команды
+вернула ошибку, я отправляю исходное сообщение в DLQ. При сбое Kafka повторяю
+только запись в DLQ или коммит оффсета. Затронутая партиция ждёт подтверждения,
+остальные продолжают работу. Если Kafka записала сообщение в DLQ, а ответ
+потерялся, повторная отправка может создать дубль в DLQ.
+
+Я публикую `trip.completed` после коммита завершённой поездки. Сбой между
+коммитом БД и подтверждением Kafka может привести к потере события. При ошибке
+публикации клиент получает завершённую поездку (`200` по HTTP, `OK` по gRPC),
+а сервис пишет ошибку в лог и увеличивает `tripgo.events.published{result="error"}`.
 
 ## Проверка и генерация
 
@@ -109,8 +157,7 @@ make migrate-status
 По условию итоговое покрытие этих пакетов должно быть не ниже 50%.
 Профиль покрытия хранится во временном файле и удаляется после команды.
 
-Для интеграционных тестов нужен PostgreSQL текущего окружения с применёнными
-миграциями:
+Для интеграционных тестов нужны Redpanda и PostgreSQL с применёнными миграциями.
 
 ```sh
 tripgoctl environment start
@@ -118,23 +165,20 @@ make migrate
 make test-integration
 ```
 
-`make test-integration` запускает тесты репозиториев с тегом `integration`
-и флагами `-race -count=2`. Каждый тест создаёт записи со случайными UUID
-и удаляет свои данные. Проверяются операции репозиториев, конкурентное
-завершение, сохранение поездки с историей и полный откат при ошибке.
-Обычный `make test` не требует запущенной БД.
+`make test-integration` проверяет репозитории и обработку команд Kafka с
+`-tags=integration -race -count=2`.
 
 Для обновления только моков выполните:
 
 ```sh
-go generate ./internal/usecase/... ./internal/http/...
+go generate ./internal/usecase/... ./internal/http/... ./internal/grpc/... ./internal/consumer/...
 ```
 
 Команды `go:generate` находятся в `contract.go`. `mockgen` записывает моки
 в соседние `mocks_test.go`; эти файлы хранятся в репозитории.
 
-`make generate` воспроизводит типы и серверные интерфейсы из OpenAPI,
-затем обновляет все моки.
+`make generate` обновляет OpenAPI-код, моки и Go-код из protobuf. Для генерации
+нужен `protoc`.
 `make migrate-down` откатывает одну миграцию; `make migrate` применяет недостающие.
 
 ## Архитектура
@@ -147,9 +191,11 @@ go generate ./internal/usecase/... ./internal/http/...
 | `internal/usecase/trip/{create,get,finish}` | Сценарии работы с поездкой через интерфейсы зависимостей      |
 | `internal/http`                             | Роутер, middleware и отдельный пакет для каждой ручки         |
 | `internal/http/domainerror`                 | Единый перевод доменных ошибок в `Problem`                    |
+| `internal/grpc` | gRPC-сервер, адаптеры и маппинг ошибок |
+| `internal/consumer/tripcommands` | Обработка команд Kafka и ручной коммит оффсетов |
 | `internal/repository`                       | SQL-запросы и преобразование данных PostgreSQL                |
 | `internal/infra`                            | Пул БД, менеджер транзакций, OpenTelemetry и обработчик slog  |
-| `internal/generated`                        | Типы и интерфейс HTTP-сервера из OpenAPI                      |
+| `internal/generated`                        | Код из OpenAPI и protobuf |
 
 Домен не знает про инфраструктуру. Юзкейсы используют домен и интерфейсы,
 объявленные в своих `contract.go`. Хендлеры объявляют интерфейсы нужных им
