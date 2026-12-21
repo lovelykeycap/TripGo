@@ -5,18 +5,27 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/lovelykeycap/TripGo/internal/infra/kafka"
 )
 
-const brokerRetryDelay = time.Second
-
 type partitionWorker struct {
-	records chan []*kgo.Record
-	stop    chan struct{}
-	done    chan struct{}
-	cancel  context.CancelFunc
+	records     chan []*kgo.Record
+	done        chan struct{}
+	stopPolling context.CancelFunc
+	stopWork    context.CancelFunc
+	rewind      *kgo.EpochOffset
 }
 
-func (c *Consumer) assign(ctx context.Context, client *kgo.Client, partitions []int32) {
+type delivery struct {
+	position  kgo.EpochOffset
+	failures  int
+	processed bool
+	dlq       *kgo.Record
+	reason    string
+}
+
+func (c *Consumer) assign(ctx context.Context, partitions []int32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pollCtx.Err() != nil {
@@ -27,14 +36,16 @@ func (c *Consumer) assign(ctx context.Context, client *kgo.Client, partitions []
 			continue
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
+		active, stop := context.WithCancel(c.pollCtx)
 		worker := &partitionWorker{
-			records: make(chan []*kgo.Record, 1), stop: make(chan struct{}), done: make(chan struct{}), cancel: cancel,
+			records: make(chan []*kgo.Record, 1), done: make(chan struct{}), stopPolling: stop, stopWork: cancel,
 		}
 		c.partitions[id] = worker
 		c.workers.Go(func() {
 			defer close(worker.done)
 			defer cancel()
-			c.runPartition(workerCtx, client, id, worker)
+			defer stop()
+			c.runPartition(workerCtx, active, id, worker)
 		})
 	}
 }
@@ -49,9 +60,9 @@ func (c *Consumer) release(client *kgo.Client, partitions []int32, lost bool) {
 		if worker, ok := c.partitions[id]; ok {
 			delete(c.partitions, id)
 			workers = append(workers, worker)
-			close(worker.stop)
+			worker.stopPolling()
 			if lost {
-				worker.cancel()
+				worker.stopWork()
 			}
 		}
 	}
@@ -62,40 +73,82 @@ func (c *Consumer) release(client *kgo.Client, partitions []int32, lost bool) {
 	client.ResumeFetchPartitions(map[string][]int32{c.topic: partitions})
 }
 
-func (c *Consumer) runPartition(ctx context.Context, client *kgo.Client, id int32, worker *partitionWorker) {
+func (c *Consumer) runPartition(ctx, active context.Context, id int32, worker *partitionWorker) {
+	var pending *delivery
 	for {
+		var records []*kgo.Record
 		select {
-		case <-c.pollCtx.Done():
+		case <-active.Done():
 			return
-		case <-worker.stop:
-			return
-		case records := <-worker.records:
-			for _, record := range records {
-				if !c.handleRecord(ctx, client, worker.stop, record) {
+		case records = <-worker.records:
+		}
+		for _, record := range records {
+			if active.Err() != nil {
+				return
+			}
+			offset := kgo.EpochOffset{Epoch: record.LeaderEpoch, Offset: record.Offset}
+			if pending == nil || pending.position != offset {
+				pending = &delivery{position: offset}
+			}
+			if err := c.handleRecord(ctx, active, record, pending); err != nil {
+				if !c.scheduleRedelivery(active, worker, record, pending, err) {
 					return
 				}
+				break
 			}
-			client.ResumeFetchPartitions(map[string][]int32{c.topic: {id}})
+			pending = nil
+		}
+		if pending == nil {
+			c.client.ResumeFetchPartitions(map[string][]int32{c.topic: {id}})
 		}
 	}
 }
 
-func (c *Consumer) handleRecord(ctx context.Context, client *kgo.Client, stopped <-chan struct{}, record *kgo.Record) bool {
-	if !c.process(ctx, stopped, record) {
+func (c *Consumer) scheduleRedelivery(active context.Context, worker *partitionWorker, record *kgo.Record, pending *delivery, err error) bool {
+	if active.Err() != nil {
 		return false
 	}
-	return c.runBrokerOperation(ctx, stopped, record, "commit trip command offset", func() error {
-		commitCtx, cancel := context.WithTimeout(ctx, c.commitTimeout)
-		defer cancel()
-		return client.CommitRecords(commitCtx, record)
+	if !kafka.BrokerRetry(err).Retry {
+		c.logger.ErrorContext(active, "trip command partition paused until reassignment",
+			"topic", record.Topic, "partition", record.Partition, "offset", record.Offset, "error", err)
+		return false
+	}
+	delay := c.backoff.Delay(c.backoff.MaxAttempts - 1 + pending.failures)
+	pending.failures++
+	c.logger.WarnContext(active, "scheduling trip command redelivery", "topic", record.Topic,
+		"partition", record.Partition, "offset", record.Offset, "delay", delay, "error", err)
+	select {
+	case <-active.Done():
+		return false
+	case <-time.After(delay):
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if active.Err() != nil {
+		return false
+	}
+	worker.rewind = &pending.position
+	c.wakePoll()
+	return true
+}
+
+func (c *Consumer) handleRecord(ctx, active context.Context, record *kgo.Record, pending *delivery) error {
+	if !pending.processed {
+		if err := c.process(ctx, active, record, pending); err != nil {
+			return err
+		}
+		pending.processed = true
+	}
+	return c.runBrokerStep(ctx, active, c.commit, func(ctx context.Context) error {
+		c.offsetsMu.RLock()
+		defer c.offsetsMu.RUnlock()
+		return c.client.CommitRecords(ctx, record)
 	})
 }
 
-func (c *Consumer) takeSlot(ctx context.Context, pollingDone, stopped <-chan struct{}) bool {
+func (c *Consumer) takeSlot(ctx context.Context, stopped <-chan struct{}) bool {
 	select {
 	case <-ctx.Done():
-		return false
-	case <-pollingDone:
 		return false
 	case <-stopped:
 		return false
@@ -103,44 +156,10 @@ func (c *Consumer) takeSlot(ctx context.Context, pollingDone, stopped <-chan str
 	}
 	select {
 	case <-ctx.Done():
-	case <-pollingDone:
 	case <-stopped:
 	default:
 		return true
 	}
 	<-c.slots
-	return false
-}
-
-func (c *Consumer) runBrokerOperation(ctx context.Context, stopped <-chan struct{}, record *kgo.Record, operation string, run func() error) bool {
-	if !c.takeSlot(ctx, nil, nil) {
-		return false
-	}
-	for attempt := 0; ; attempt++ {
-		err := run()
-		<-c.slots
-		if err == nil {
-			return true
-		}
-		if attempt == 0 && ctx.Err() == nil {
-			c.logger.ErrorContext(ctx, "trip command Kafka operation failed", "operation", operation,
-				"topic", record.Topic, "partition", record.Partition, "offset", record.Offset, "error", err)
-		}
-		if !c.waitForBrokerRetry(ctx, stopped) || !c.takeSlot(ctx, c.pollCtx.Done(), stopped) {
-			return false
-		}
-	}
-}
-
-func (c *Consumer) waitForBrokerRetry(ctx context.Context, stopped <-chan struct{}) bool {
-	timer := time.NewTimer(brokerRetryDelay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-	case <-c.pollCtx.Done():
-	case <-stopped:
-	case <-timer.C:
-		return true
-	}
 	return false
 }

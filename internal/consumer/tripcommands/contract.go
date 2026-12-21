@@ -15,6 +15,6 @@ type tripCreator interface {
 	CreateFromCommand(ctx context.Context, commandID uuid.UUID, input create.Input) (created bool, err error)
 }
 
-type publisher interface {
-	Publish(ctx context.Context, record *kgo.Record) error
+type producer interface {
+	Send(ctx context.Context, record *kgo.Record) error
 }

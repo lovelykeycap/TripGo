@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	domaintrip "github.com/lovelykeycap/TripGo/internal/domain/trip"
+	"github.com/lovelykeycap/TripGo/internal/model/outbox"
 )
 
 func TestTripCompletedRecord(t *testing.T) {
@@ -21,10 +22,11 @@ func TestTripCompletedRecord(t *testing.T) {
 		ID: uuid.New(), UserID: uuid.New(), DriverID: uuid.New(), Price: 1450,
 		Status: domaintrip.StatusCompleted, StartedAt: started, FinishedAt: &finished,
 	}
-	record, err := tripCompletedRecord(topic, trip, occurred)
+	event, err := outbox.NewTripCompleted(trip, occurred)
 	if err != nil {
 		t.Fatal(err)
 	}
+	record := tripEventRecord(topic, event)
 	if record.Topic != topic || string(record.Key) != trip.ID.String() {
 		t.Errorf("topic = %q, key = %q", record.Topic, record.Key)
 	}

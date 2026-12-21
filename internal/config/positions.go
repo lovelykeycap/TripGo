@@ -33,6 +33,26 @@ func (cfg *Config) loadPositionConfig() error {
 		return err
 	}
 	cfg.PushRequestTimeout, err = durationEnv("PUSH_REQUEST_TIMEOUT")
+	if err != nil {
+		return err
+	}
+	cfg.PushRateLimitRPS, err = positiveInt32Env("PUSH_RATE_LIMIT_RPS")
+	if err != nil {
+		return err
+	}
+	cfg.PushRateLimitBurst, err = positiveInt32Env("PUSH_RATE_LIMIT_BURST")
+	if err != nil {
+		return err
+	}
+	cfg.PushBreakerFailureThreshold, err = positiveInt32Env("PUSH_BREAKER_FAILURE_THRESHOLD")
+	if err != nil {
+		return err
+	}
+	cfg.PushBreakerOpenTimeout, err = durationEnv("PUSH_BREAKER_OPEN_TIMEOUT")
+	if err != nil {
+		return err
+	}
+	cfg.PushBreakerSuccessThreshold, err = positiveInt32Env("PUSH_BREAKER_SUCCESS_THRESHOLD")
 	return err
 }
 

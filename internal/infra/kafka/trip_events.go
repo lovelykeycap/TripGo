@@ -3,37 +3,47 @@ package kafka
 import (
 	"context"
 	"fmt"
-	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	domaintrip "github.com/lovelykeycap/TripGo/internal/domain/trip"
+	"github.com/lovelykeycap/TripGo/internal/model/outbox"
 )
 
 type TripEvents struct {
-	producer  *Producer
+	publisher *Publisher
 	topic     string
 	published metric.Int64Counter
 }
 
-func NewTripEvents(producer *Producer, topic string, meter metric.Meter) (*TripEvents, error) {
+func NewTripEvents(publisher *Publisher, topic string, meter metric.Meter) (*TripEvents, error) {
 	published, err := meter.Int64Counter("tripgo.events.published", metric.WithUnit("{event}"))
 	if err != nil {
 		return nil, fmt.Errorf("create trip events counter: %w", err)
 	}
-	return &TripEvents{producer: producer, topic: topic, published: published}, nil
+	return &TripEvents{publisher: publisher, topic: topic, published: published}, nil
 }
 
-func (p *TripEvents) PublishTripCompleted(ctx context.Context, trip domaintrip.Trip) error {
-	record, err := tripCompletedRecord(p.topic, trip, time.Now())
-	if err == nil {
-		err = p.producer.Publish(ctx, record)
-	}
+func (p *TripEvents) Publish(ctx context.Context, event outbox.Event) error {
+	err := p.publisher.Publish(ctx, tripEventRecord(p.topic, event))
 	result := "ok"
 	if err != nil {
 		result = "error"
 	}
-	p.published.Add(ctx, 1, metric.WithAttributes(attribute.String("event_type", tripCompletedType), attribute.String("result", result)))
+	p.published.Add(ctx, 1, metric.WithAttributes(attribute.String("event_type", event.EventType), attribute.String("result", result)))
 	return err
+}
+
+func tripEventRecord(topic string, event outbox.Event) *kgo.Record {
+	return &kgo.Record{
+		Topic: topic,
+		Key:   []byte(event.AggregateID.String()),
+		Value: event.Payload,
+		Headers: []kgo.RecordHeader{
+			{Key: "event_type", Value: []byte(event.EventType)},
+			{Key: "event_id", Value: []byte(event.ID.String())},
+			{Key: "content-type", Value: []byte("application/json")},
+		},
+	}
 }

@@ -1,4 +1,4 @@
-package kafka
+package outbox
 
 import (
 	"encoding/json"
@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/twmb/franz-go/pkg/kgo"
 
 	domaintrip "github.com/lovelykeycap/TripGo/internal/domain/trip"
 )
@@ -26,13 +25,13 @@ type tripCompletedEvent struct {
 	OccurredAt time.Time `json:"occurred_at"`
 }
 
-func tripCompletedRecord(topic string, trip domaintrip.Trip, at time.Time) (*kgo.Record, error) {
+func NewTripCompleted(trip domaintrip.Trip, at time.Time) (Event, error) {
 	if trip.FinishedAt == nil {
-		return nil, errors.New("completed trip has no finish time")
+		return Event{}, errors.New("completed trip has no finish time")
 	}
-	id, err := uuid.NewRandom()
+	id, err := uuid.NewV7()
 	if err != nil {
-		return nil, fmt.Errorf("generate event ID: %w", err)
+		return Event{}, fmt.Errorf("generate event ID: %w", err)
 	}
 	body, err := json.Marshal(tripCompletedEvent{
 		EventID: id, EventType: tripCompletedType, TripID: trip.ID,
@@ -40,17 +39,8 @@ func tripCompletedRecord(topic string, trip domaintrip.Trip, at time.Time) (*kgo
 		StartedAt: trip.StartedAt.UTC(), FinishedAt: trip.FinishedAt.UTC(), OccurredAt: at.UTC(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("encode trip completed event: %w", err)
+		return Event{}, fmt.Errorf("encode trip completed event: %w", err)
 	}
 
-	return &kgo.Record{
-		Topic: topic,
-		Key:   []byte(trip.ID.String()),
-		Value: body,
-		Headers: []kgo.RecordHeader{
-			{Key: "event_type", Value: []byte(tripCompletedType)},
-			{Key: "event_id", Value: []byte(id.String())},
-			{Key: "content-type", Value: []byte("application/json")},
-		},
-	}, nil
+	return Event{ID: id, AggregateID: trip.ID, EventType: tripCompletedType, Payload: body}, nil
 }

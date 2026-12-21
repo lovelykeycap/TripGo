@@ -39,7 +39,10 @@ import (
 	"github.com/lovelykeycap/TripGo/internal/infra/positionstream"
 	"github.com/lovelykeycap/TripGo/internal/infra/postgres"
 	"github.com/lovelykeycap/TripGo/internal/infra/postgres/telemetry"
+	"github.com/lovelykeycap/TripGo/internal/infra/ratelimit"
+	"github.com/lovelykeycap/TripGo/internal/infra/retry"
 	"github.com/lovelykeycap/TripGo/internal/infra/telemetry/tripmetrics"
+	outboxrepo "github.com/lovelykeycap/TripGo/internal/repository/outbox"
 	"github.com/lovelykeycap/TripGo/internal/repository/processedcommand"
 	triprepository "github.com/lovelykeycap/TripGo/internal/repository/trip"
 	"github.com/lovelykeycap/TripGo/internal/repository/triphistory"
@@ -50,6 +53,7 @@ import (
 	createposition "github.com/lovelykeycap/TripGo/internal/usecase/trip/positions/create"
 	listposition "github.com/lovelykeycap/TripGo/internal/usecase/trip/positions/list"
 	watchposition "github.com/lovelykeycap/TripGo/internal/usecase/trip/positions/watch"
+	"github.com/lovelykeycap/TripGo/internal/worker/outbox"
 	"github.com/lovelykeycap/TripGo/internal/worker/positions"
 )
 
@@ -62,6 +66,7 @@ type Container struct {
 	telemetry       *telemetry.Providers
 	positions       positionRuntime
 	kafkaProducer   *kafka.Producer
+	outbox          *outbox.Publisher
 	tripCommands    *tripcommands.Consumer
 	positionStreams *positionstream.Hub
 }
@@ -114,7 +119,9 @@ func New(rootCtx context.Context, cfg config.Config, logger *slog.Logger) (*Cont
 	historyRepo := triphistory.New(pool, cfg.DatabaseQueryTimeout)
 	commandRepo := processedcommand.New(cfg.DatabaseQueryTimeout)
 	positionRepo := tripposition.New(pool, cfg.DatabaseQueryTimeout)
+	outboxRepo := outboxrepo.New(pool, cfg.DatabaseQueryTimeout)
 	txManager := postgres.NewTxManager(pool, cfg.DatabaseQueryTimeout)
+	outboxTx := postgres.NewTxManager(pool, cfg.DatabaseQueryTimeout+cfg.BrokerPublishTimeout)
 
 	tripMeter := providers.MeterProvider.Meter("github.com/lovelykeycap/TripGo/internal/infra/telemetry/tripmetrics")
 	tripMetrics, err := tripmetrics.New(tripMeter, tripRepo, logger)
@@ -124,7 +131,22 @@ func New(rootCtx context.Context, cfg config.Config, logger *slog.Logger) (*Cont
 	}
 
 	const pushScope = "github.com/lovelykeycap/TripGo/internal/gateway/push"
-	pushGateway, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, traceProvider.Tracer(pushScope), providers.MeterProvider.Meter(pushScope))
+	retryPolicy := retry.Policy{
+		MaxAttempts: int(cfg.PushRetryMaxAttempts),
+		Initial:     cfg.PushBackoffInitial,
+		Max:         cfg.PushBackoffMax,
+		Multiplier:  cfg.PushBackoffMultiplier,
+		Jitter:      cfg.PushBackoffJitter,
+	}
+	limiter := ratelimit.New(cfg.PushRateLimitRPS, cfg.PushRateLimitBurst)
+	pushGateway, err := push.New(push.Settings{
+		Addr: cfg.PushGRPCAddr, Timeout: cfg.PushRequestTimeout, Retry: retryPolicy,
+		Breaker: push.BreakerSettings{
+			FailureThreshold: cfg.PushBreakerFailureThreshold,
+			OpenTimeout:      cfg.PushBreakerOpenTimeout,
+			SuccessThreshold: cfg.PushBreakerSuccessThreshold,
+		},
+	}, limiter, logger, traceProvider.Tracer(pushScope), providers.MeterProvider.Meter(pushScope))
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize push gateway: %w", err),
 			shutdownPostgresAndTelemetry(rootCtx, pool, providers, cfg.ShutdownTimeout))
@@ -132,7 +154,7 @@ func New(rootCtx context.Context, cfg config.Config, logger *slog.Logger) (*Cont
 
 	createTracer := traceProvider.Tracer("github.com/lovelykeycap/TripGo/internal/usecase/trip/create")
 	createTrip := tripcreate.New(tripRepo, historyRepo, commandRepo, txManager, createTracer, logger, tripMetrics)
-	producer, tripEvents, tripCommands, err := newKafka(rootCtx, cfg, createTrip, providers, logger)
+	producer, outboxPublisher, tripCommands, err := newKafka(rootCtx, cfg, retryPolicy, createTrip, outboxRepo, outboxTx, providers, logger)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize Kafka: %w", err), pushGateway.Close(),
 			shutdownPostgresAndTelemetry(rootCtx, pool, providers, cfg.ShutdownTimeout))
@@ -142,7 +164,7 @@ func New(rootCtx context.Context, cfg config.Config, logger *slog.Logger) (*Cont
 	getTrip := tripget.New(tripRepo, getTracer)
 	positionStreams := positionstream.New(int(cfg.WatchPositionsBufferSize))
 	finishTracer := traceProvider.Tracer("github.com/lovelykeycap/TripGo/internal/usecase/trip/finish")
-	finishTrip := tripfinish.New(tripRepo, historyRepo, txManager, finishTracer, logger, tripMetrics, tripEvents, positionStreams)
+	finishTrip := tripfinish.New(tripRepo, historyRepo, txManager, finishTracer, logger, tripMetrics, outboxRepo, positionStreams)
 	createPositionTracer := traceProvider.Tracer("github.com/lovelykeycap/TripGo/internal/usecase/trip/positions/create")
 	createPosition := createposition.New(tripRepo, positionRepo, txManager, createPositionTracer, tripMetrics, positionQueue, positionStreams, time.Now)
 	listPositionsTracer := traceProvider.Tracer("github.com/lovelykeycap/TripGo/internal/usecase/trip/positions/list")
@@ -200,6 +222,7 @@ func New(rootCtx context.Context, cfg config.Config, logger *slog.Logger) (*Cont
 		shutdownTimeout: cfg.ShutdownTimeout,
 		telemetry:       providers,
 		kafkaProducer:   producer,
+		outbox:          outboxPublisher,
 		tripCommands:    tripCommands,
 		positionStreams: positionStreams,
 		positions: positionRuntime{
@@ -220,6 +243,7 @@ func (a *Container) Run(rootCtx context.Context) error {
 	const servers = 2
 	serverErr := make(chan error, servers)
 	stopPositions := a.positions.start(rootCtx)
+	stopOutbox := a.outbox.Start(rootCtx)
 	go a.tripCommands.Run()
 
 	a.logger.Info("starting HTTP server", "addr", a.server.Addr)
@@ -248,7 +272,7 @@ func (a *Container) Run(rootCtx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(rootCtx), a.shutdownTimeout)
 	defer cancel()
 
-	shutdownErr := a.shutdown(shutdownCtx, stopPositions)
+	shutdownErr := a.shutdown(shutdownCtx, stopPositions, stopOutbox)
 	for range remaining {
 		select {
 		case err := <-serverErr:
@@ -261,7 +285,7 @@ func (a *Container) Run(rootCtx context.Context) error {
 	return errors.Join(serveErr, shutdownErr)
 }
 
-func (a *Container) shutdown(ctx context.Context, stopPositions func(context.Context) error) error {
+func (a *Container) shutdown(ctx context.Context, stopPositions, stopOutbox func(context.Context) error) error {
 	a.positionStreams.Close()
 	grpcErr := make(chan error, 1)
 	go func() {
@@ -273,8 +297,14 @@ func (a *Container) shutdown(ctx context.Context, stopPositions func(context.Con
 	}()
 	httpErr := a.shutdownHTTP(ctx)
 	grpcShutdownErr := <-grpcErr
+
+	outboxErr := make(chan error, 1)
+	go func() {
+		outboxErr <- stopOutbox(ctx)
+	}()
 	positionsErr := stopPositions(ctx)
 	commandsShutdownErr := <-commandsErr
+	outboxShutdownErr := <-outboxErr
 
 	kafkaErr := a.kafkaProducer.Close(ctx)
 	telemetryErr := a.telemetry.Shutdown(ctx)
@@ -283,7 +313,7 @@ func (a *Container) shutdown(ctx context.Context, stopPositions func(context.Con
 		a.logger.Info("PostgreSQL pool closed")
 	}
 
-	return errors.Join(httpErr, grpcShutdownErr, positionsErr, commandsShutdownErr, kafkaErr, telemetryErr, poolErr)
+	return errors.Join(httpErr, grpcShutdownErr, positionsErr, commandsShutdownErr, outboxShutdownErr, kafkaErr, telemetryErr, poolErr)
 }
 
 func (a *Container) shutdownHTTP(ctx context.Context) error {

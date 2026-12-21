@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -12,6 +14,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/lovelykeycap/TripGo/internal/infra/kafka"
+	"github.com/lovelykeycap/TripGo/internal/infra/retry"
 )
 
 type Settings struct {
@@ -20,35 +25,41 @@ type Settings struct {
 	DLQ           string
 	Group         string
 	Workers       int
+	Publish       kafka.PublishSettings
 	CommitTimeout time.Duration
 	FetchMaxWait  time.Duration
 	LagTimeout    time.Duration
 }
 
 type Consumer struct {
-	client        *kgo.Client
-	creator       tripCreator
-	publisher     publisher
-	tracer        trace.Tracer
-	consumed      metric.Int64Counter
-	lagGauge      metric.Registration
-	logger        *slog.Logger
-	commitTimeout time.Duration
-	topic         string
-	dlq           string
+	client   *kgo.Client
+	creator  tripCreator
+	producer producer
+	publish  brokerStep
+	commit   brokerStep
+	backoff  retry.Policy
+	tracer   trace.Tracer
+	consumed metric.Int64Counter
+	lagGauge metric.Registration
+	logger   *slog.Logger
+	topic    string
+	dlq      string
 
 	pollCtx  context.Context
 	stopPoll context.CancelFunc
+	fetchCtx context.Context
+	wakePoll context.CancelFunc
 	stopWork context.CancelFunc
 	done     chan struct{}
 	slots    chan struct{}
 
 	mu         sync.Mutex
+	offsetsMu  sync.RWMutex
 	partitions map[int32]*partitionWorker
 	workers    sync.WaitGroup
 }
 
-func New(ctx context.Context, cfg Settings, creator tripCreator, publisher publisher, tracer trace.Tracer, meter metric.Meter, logger *slog.Logger) (*Consumer, error) {
+func New(ctx context.Context, cfg Settings, creator tripCreator, sender producer, tracer trace.Tracer, meter metric.Meter, logger *slog.Logger) (*Consumer, error) {
 	if cfg.Workers <= 0 {
 		return nil, errors.New("command consumer needs at least one worker")
 	}
@@ -56,26 +67,37 @@ func New(ctx context.Context, cfg Settings, creator tripCreator, publisher publi
 	if err != nil {
 		return nil, fmt.Errorf("create commands consumed counter: %w", err)
 	}
+	publish, err := newBrokerStep("kafka.publish", cfg.Publish.Timeout, cfg.Publish.Retry, logger, meter)
+	if err != nil {
+		return nil, err
+	}
+	commit, err := newBrokerStep("kafka.commit", cfg.CommitTimeout, cfg.Publish.Retry, logger, meter)
+	if err != nil {
+		return nil, err
+	}
 	pollCtx, stopPoll := context.WithCancel(context.WithoutCancel(ctx))
+	fetchCtx, wakePoll := context.WithCancel(pollCtx)
 	workCtx, stopWork := context.WithCancel(context.WithoutCancel(ctx))
 	c := &Consumer{
-		creator: creator, publisher: publisher, tracer: tracer, consumed: consumed, logger: logger,
-		commitTimeout: cfg.CommitTimeout, topic: cfg.Topic, dlq: cfg.DLQ,
-		pollCtx: pollCtx, stopPoll: stopPoll, stopWork: stopWork, done: make(chan struct{}),
+		creator: creator, producer: sender, publish: publish, commit: commit, backoff: cfg.Publish.Retry,
+		tracer: tracer, consumed: consumed, logger: logger, topic: cfg.Topic, dlq: cfg.DLQ,
+		pollCtx: pollCtx, stopPoll: stopPoll, fetchCtx: fetchCtx, wakePoll: wakePoll,
+		stopWork: stopWork, done: make(chan struct{}),
 		slots: make(chan struct{}, cfg.Workers), partitions: make(map[int32]*partitionWorker),
 	}
 	c.client, err = kgo.NewClient(
 		kgo.WithContext(workCtx),
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.DialTimeout(cfg.CommitTimeout),
+		kgo.RequestRetries(0),
 		kgo.FetchMaxWait(cfg.FetchMaxWait),
 		kgo.ConsumerGroup(cfg.Group),
 		kgo.ConsumeTopics(cfg.Topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
-		kgo.OnPartitionsAssigned(func(_ context.Context, client *kgo.Client, assigned map[string][]int32) {
-			c.assign(workCtx, client, assigned[c.topic])
+		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+			c.assign(workCtx, assigned[c.topic])
 		}),
 		kgo.OnPartitionsRevoked(func(_ context.Context, client *kgo.Client, revoked map[string][]int32) {
 			c.release(client, revoked[c.topic], false)
@@ -104,12 +126,18 @@ func (c *Consumer) Run() {
 	defer c.stopWork()
 	const maxPollRecords = 64
 	for c.pollCtx.Err() == nil {
-		fetches := c.client.PollRecords(c.pollCtx, maxPollRecords)
-		if !fetches.IsClientClosed() && c.pollCtx.Err() == nil {
+		fetches := c.client.PollRecords(c.fetchCtx, maxPollRecords)
+		if len(fetches) > 0 && !fetches.IsClientClosed() && c.pollCtx.Err() == nil {
 			fetches.EachError(func(topic string, partition int32, err error) {
+				if errors.Is(err, context.Canceled) && c.fetchCtx.Err() != nil {
+					return
+				}
 				c.logger.WarnContext(c.pollCtx, "fetch trip commands", "topic", topic, "partition", partition, "error", err)
 			})
 			fetches.EachPartition(c.dispatch)
+			if c.fetchCtx.Err() != nil {
+				c.rewindPartitions()
+			}
 		}
 		c.client.AllowRebalance()
 		if fetches.IsClientClosed() {
@@ -122,6 +150,26 @@ func (c *Consumer) Run() {
 		c.logger.Warn("unregister Kafka consumer lag gauge", "error", err)
 	}
 	c.client.Close()
+}
+
+func (c *Consumer) rewindPartitions() {
+	c.mu.Lock()
+	c.fetchCtx, c.wakePoll = context.WithCancel(c.pollCtx)
+	offsets := make(map[int32]kgo.EpochOffset)
+	for id, worker := range c.partitions {
+		if worker.rewind != nil {
+			offsets[id] = *worker.rewind
+			worker.rewind = nil
+		}
+	}
+	c.mu.Unlock()
+	if len(offsets) == 0 {
+		return
+	}
+	c.offsetsMu.Lock()
+	c.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{c.topic: offsets})
+	c.offsetsMu.Unlock()
+	c.client.ResumeFetchPartitions(map[string][]int32{c.topic: slices.Collect(maps.Keys(offsets))})
 }
 
 func (c *Consumer) Stop(ctx context.Context) error {

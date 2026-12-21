@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"reflect"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
 
+	"github.com/lovelykeycap/TripGo/internal/infra/retry"
 	"github.com/lovelykeycap/TripGo/internal/usecase/trip/create"
 )
 
@@ -73,17 +73,23 @@ func TestProcessCommand(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			creator := NewMocktripCreator(ctrl)
-			pub := NewMockpublisher(ctrl)
+			pub := NewMockproducer(ctrl)
 			tracer := tracenoop.NewTracerProvider().Tracer("test")
-			counter, err := metricnoop.NewMeterProvider().Meter("test").Int64Counter("consumed")
+			meter := metricnoop.NewMeterProvider().Meter("test")
+			counter, err := meter.Int64Counter("consumed")
 			if err != nil {
 				t.Fatal(err)
 			}
 			pollCtx, stopPoll := context.WithCancel(t.Context())
 			defer stopPoll()
+			logger := slog.New(slog.DiscardHandler)
+			step, err := newBrokerStep("kafka.publish", time.Second, retry.Policy{MaxAttempts: 1}, logger, meter)
+			if err != nil {
+				t.Fatal(err)
+			}
 			c := Consumer{
-				creator: creator, publisher: pub, tracer: tracer, consumed: counter, dlq: "commands.dlq",
-				logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), pollCtx: pollCtx, slots: make(chan struct{}, 1),
+				creator: creator, producer: pub, publish: step, tracer: tracer, consumed: counter, dlq: "commands.dlq",
+				logger: logger, pollCtx: pollCtx, slots: make(chan struct{}, 1),
 			}
 			id, userID, driverID := uuid.New(), uuid.New(), uuid.New()
 			record := &kgo.Record{
@@ -97,7 +103,7 @@ func TestProcessCommand(t *testing.T) {
 			}
 			if tt.malformed {
 				record.Value = []byte(`{`)
-				pub.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, dlq *kgo.Record) error {
+				pub.EXPECT().Send(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, dlq *kgo.Record) error {
 					if dlq.Topic != c.dlq || string(dlq.Key) != string(record.Key) || string(dlq.Value) != string(record.Value) {
 						t.Fatalf("wrong DLQ record: %+v", dlq)
 					}
@@ -129,8 +135,8 @@ func TestProcessCommand(t *testing.T) {
 			} else {
 				creator.EXPECT().CreateFromCommand(gomock.Any(), id, create.Input{UserID: userID, DriverID: driverID}).Return(tt.created, nil)
 			}
-			if ok := c.process(t.Context(), nil, record); ok != (tt.publish == nil) {
-				t.Fatalf("process completed = %v with publish error %v", ok, tt.publish)
+			if err := c.process(t.Context(), pollCtx, record, &delivery{}); !errors.Is(err, tt.publish) {
+				t.Fatalf("process error = %v, want %v", err, tt.publish)
 			}
 		})
 	}
@@ -167,8 +173,8 @@ func TestConsumeUsesKafkaTraceParent(t *testing.T) {
 			if tt.header != "" {
 				record.Headers = []kgo.RecordHeader{{Key: "traceparent", Value: []byte(tt.header)}}
 			}
-			if !consumer.process(t.Context(), nil, record) {
-				t.Fatal("command was not processed")
+			if err := consumer.process(t.Context(), t.Context(), record, &delivery{}); err != nil {
+				t.Fatal(err)
 			}
 			ended := recorder.Ended()
 			if len(ended) != 1 || ended[0].SpanKind() != trace.SpanKindConsumer {

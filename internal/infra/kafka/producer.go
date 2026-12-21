@@ -2,9 +2,12 @@ package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -13,29 +16,33 @@ import (
 )
 
 type Producer struct {
-	client   *kgo.Client
+	client   producerClient
 	timeout  time.Duration
 	tracer   trace.Tracer
 	duration metric.Float64Histogram
 }
 
-func NewProducer(brokers []string, timeout time.Duration, tracer trace.Tracer, meter metric.Meter) (*Producer, error) {
+func NewProducer(brokers []string, cfg PublishSettings, tracer trace.Tracer, meter metric.Meter) (*Producer, error) {
 	duration, err := meter.Float64Histogram("messaging.publish.duration", metric.WithUnit("s"))
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka publish duration histogram: %w", err)
 	}
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
-		kgo.DialTimeout(timeout),
-		kgo.RecordDeliveryTimeout(max(time.Second, timeout)),
+		kgo.DialTimeout(cfg.Timeout),
+		kgo.RecordDeliveryTimeout(max(time.Second, cfg.Timeout)),
+		kgo.AllowIdempotentProduceCancellation(),
+		kgo.RecordRetries(0),
+		kgo.RequestRetries(0),
+		kgo.MetadataMinAge(max(10*time.Millisecond, min(cfg.Retry.Initial, 5*time.Second))),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
 	}
-	return &Producer{client: client, timeout: timeout, tracer: tracer, duration: duration}, nil
+	return &Producer{client: client, timeout: cfg.Timeout, tracer: tracer, duration: duration}, nil
 }
 
-func (p *Producer) Publish(ctx context.Context, record *kgo.Record) error {
+func (p *Producer) Send(ctx context.Context, record *kgo.Record) error {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 
@@ -45,12 +52,17 @@ func (p *Producer) Publish(ctx context.Context, record *kgo.Record) error {
 		trace.WithAttributes(attribute.String("messaging.system", "kafka"), destination),
 	)
 	defer span.End()
-	injectTraceContext(ctx, record)
+	attempt := *record
+	attempt.Headers = slices.Clone(record.Headers)
+	injectTraceContext(ctx, &attempt)
 
 	started := time.Now()
-	err := p.awaitPublish(ctx, record)
+	err := p.awaitPublish(ctx, &attempt)
 	p.duration.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(destination))
 	if err != nil {
+		if errors.Is(err, kerr.NotLeaderForPartition) || errors.Is(err, kerr.LeaderNotAvailable) || errors.Is(err, kerr.UnknownTopicOrPartition) {
+			p.client.ForceMetadataRefresh()
+		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "publish Kafka record")
 	}

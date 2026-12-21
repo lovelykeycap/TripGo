@@ -32,7 +32,7 @@ test-integration:
 	@set -eu; \
 	$(call load_env,.env) \
 	: "$${DATABASE_URL:?Set DATABASE_URL in the environment or .env}"; \
-	go test -race -count=2 -tags=integration ./internal/repository/... ./internal/consumer/...
+	go test -race -count=2 -tags=integration ./internal/repository/... ./internal/consumer/... ./internal/worker/outbox
 
 lint:
 	golangci-lint run ./...
@@ -44,7 +44,7 @@ generate:
 		-package api \
 		-o internal/generated/api.gen.go \
 		contracts/openapi/trip-service.openapi.yaml
-	go generate ./internal/usecase/... ./internal/http/... ./internal/grpc/... ./internal/consumer/...
+	go generate ./internal/usecase/... ./internal/http/... ./internal/grpc/... ./internal/consumer/... ./internal/worker/outbox
 	@set -eu; \
 	plugins_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$plugins_dir"' EXIT; \
@@ -58,6 +58,7 @@ generate:
 		--go_out=internal/generated --go_opt=paths=source_relative --go_opt="$$push_go_package" \
 		--go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative --go-grpc_opt="$$push_go_package" \
 		contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto
+	go generate ./internal/gateway/... ./internal/infra/kafka/...
 
 define goose
 	@set -eu; \

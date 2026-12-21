@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,11 +22,14 @@ import (
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/mock/gomock"
 
 	"github.com/lovelykeycap/TripGo/internal/infra/kafka"
 	"github.com/lovelykeycap/TripGo/internal/infra/postgres"
+	"github.com/lovelykeycap/TripGo/internal/infra/retry"
 	"github.com/lovelykeycap/TripGo/internal/infra/telemetry/tripmetrics"
 	"github.com/lovelykeycap/TripGo/internal/repository/processedcommand"
 	triprepo "github.com/lovelykeycap/TripGo/internal/repository/trip"
@@ -36,7 +41,7 @@ const integrationTimeout = 12 * time.Second
 
 func TestIntegrationConsumeTripCommands(t *testing.T) {
 	cfg, writer, pool := integrationClients(t)
-	consumer, _ := startConsumer(t, t.Context(), cfg, pool, newDLQProducer(t, cfg.Brokers))
+	consumer, _ := startConsumer(t, t.Context(), cfg, pool, newDLQProducer(t, cfg))
 	first, userID, driverID := uuid.New(), uuid.New(), uuid.New()
 	last := uuid.New()
 	cleanTrips(t, pool, userID)
@@ -55,11 +60,11 @@ func TestIntegrationConsumeTripCommands(t *testing.T) {
 
 func TestIntegrationShutdownDuringDLQFailure(t *testing.T) {
 	cfg, writer, pool := integrationClients(t)
-	pub := NewMockpublisher(gomock.NewController(t))
+	pub := NewMockproducer(gomock.NewController(t))
 	publishing, finish := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(finish) })
 	defer release()
-	pub.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ *kgo.Record) error {
+	pub.EXPECT().Send(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ *kgo.Record) error {
 		close(publishing)
 		select {
 		case <-finish:
@@ -99,7 +104,7 @@ func TestIntegrationShutdownDuringDLQFailure(t *testing.T) {
 	}
 	assertTrips(t, pool, userID, 1)
 
-	restarted, reader := startConsumer(t, t.Context(), cfg, pool, newDLQProducer(t, cfg.Brokers))
+	restarted, reader := startConsumer(t, t.Context(), cfg, pool, newDLQProducer(t, cfg))
 	awaitOffset(t, restarted, 0, blocked.Offset+1)
 	assertTrips(t, pool, userID, 2)
 	assertDLQ(t, cfg, bad)
@@ -107,35 +112,56 @@ func TestIntegrationShutdownDuringDLQFailure(t *testing.T) {
 }
 
 func TestIntegrationPartitionRecoversAfterKafkaFailure(t *testing.T) {
-	for _, operation := range []string{"publish", "commit"} {
-		t.Run(operation, func(t *testing.T) {
+	for _, tt := range []struct {
+		operation string
+		firstErr  error
+		dialErr   syscall.Errno
+	}{
+		{"publish", kerr.RequestTimedOut, syscall.EHOSTUNREACH},
+		{"commit", kerr.RebalanceInProgress, syscall.ENETUNREACH},
+	} {
+		t.Run(tt.operation, func(t *testing.T) {
 			cfg, writer, pool := integrationClients(t)
 			cfg.Workers = 1
-			failed, restored := make(chan struct{}), make(chan struct{})
-			markFailed := sync.OnceFunc(func() { close(failed) })
+			cfg.Publish.Retry.MaxAttempts = 2
+			exhausted, restored := make(chan struct{}), make(chan struct{})
+			var attempts int
 			failWhileUnavailable := func() error {
 				select {
 				case <-restored:
 					return nil
 				default:
-					markFailed()
-					return errors.New("Kafka unavailable")
+					attempts++
+					if attempts == cfg.Publish.Retry.MaxAttempts {
+						close(exhausted)
+					}
+					if attempts == 1 {
+						return tt.firstErr
+					}
+					return &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", tt.dialErr)}
 				}
 			}
 
 			ctx := t.Context()
-			producer := newDLQProducer(t, cfg.Brokers)
-			pub := NewMockpublisher(gomock.NewController(t))
-			publish := pub.EXPECT().Publish(gomock.Any(), gomock.Any())
-			if operation == "publish" {
+			producer := newDLQProducer(t, cfg)
+			pub := NewMockproducer(gomock.NewController(t))
+			publish := pub.EXPECT().Send(gomock.Any(), gomock.Any())
+			switch tt.operation {
+			case "publish":
+				calls := make(map[trace.SpanID]int)
 				publish.DoAndReturn(func(ctx context.Context, record *kgo.Record) error {
+					spanID := trace.SpanContextFromContext(ctx).SpanID()
+					calls[spanID]++
+					if !spanID.IsValid() || calls[spanID] > cfg.Publish.Retry.MaxAttempts {
+						t.Errorf("consume span %s: %d attempts", spanID, calls[spanID])
+					}
 					if err := failWhileUnavailable(); err != nil {
 						return err
 					}
-					return producer.Publish(ctx, record)
-				}).MinTimes(2)
-			} else {
-				publish.DoAndReturn(producer.Publish).Times(1)
+					return producer.Send(ctx, record)
+				}).MinTimes(cfg.Publish.Retry.MaxAttempts + 1)
+			case "commit":
+				publish.DoAndReturn(producer.Send).Times(1)
 				ctx = kgo.PreCommitFnContext(ctx, func(req *kmsg.OffsetCommitRequest) error {
 					for _, topic := range req.Topics {
 						for _, partition := range topic.Partitions {
@@ -157,9 +183,9 @@ func TestIntegrationPartitionRecoversAfterKafkaFailure(t *testing.T) {
 			deadline, cancel := context.WithTimeout(t.Context(), integrationTimeout)
 			defer cancel()
 			select {
-			case <-failed:
+			case <-exhausted:
 			case <-deadline.Done():
-				t.Fatal("consumer did not encounter the injected Kafka failure")
+				t.Fatal("consumer did not exhaust Kafka attempts")
 			}
 			sendCommands(t, writer, other)
 			awaitOffset(t, consumer, 1, other.Offset+1)
@@ -187,6 +213,10 @@ func integrationClients(t *testing.T) (Settings, *kgo.Client, *pgxpool.Pool) {
 	cfg := Settings{
 		Brokers: strings.Split(brokers, ","), Topic: prefix + "-commands", DLQ: prefix + "-dlq", Group: prefix,
 		Workers: 2, CommitTimeout: 2 * time.Second, FetchMaxWait: 250 * time.Millisecond, LagTimeout: 2 * time.Second,
+		Publish: kafka.PublishSettings{
+			Timeout: 2 * time.Second,
+			Retry:   retry.Policy{MaxAttempts: 4, Initial: 200 * time.Millisecond, Max: time.Second, Multiplier: 2},
+		},
 	}
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
@@ -238,9 +268,9 @@ func integrationClients(t *testing.T) (Settings, *kgo.Client, *pgxpool.Pool) {
 	return cfg, writer, pool
 }
 
-func newDLQProducer(t *testing.T, brokers []string) *kafka.Producer {
+func newDLQProducer(t *testing.T, cfg Settings) *kafka.Producer {
 	t.Helper()
-	producer, err := kafka.NewProducer(brokers, 2*time.Second, tracenoop.NewTracerProvider().Tracer("test"), metricnoop.NewMeterProvider().Meter("test"))
+	producer, err := kafka.NewProducer(cfg.Brokers, cfg.Publish, tracenoop.NewTracerProvider().Tracer("test"), metricnoop.NewMeterProvider().Meter("test"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +284,7 @@ func newDLQProducer(t *testing.T, brokers []string) *kafka.Producer {
 	return producer
 }
 
-func startConsumer(t *testing.T, ctx context.Context, cfg Settings, pool *pgxpool.Pool, pub publisher) (*Consumer, *sdkmetric.ManualReader) {
+func startConsumer(t *testing.T, ctx context.Context, cfg Settings, pool *pgxpool.Pool, sender producer) (*Consumer, *sdkmetric.ManualReader) {
 	t.Helper()
 	const queryTimeout = 3 * time.Second
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -267,14 +297,14 @@ func startConsumer(t *testing.T, ctx context.Context, cfg Settings, pool *pgxpoo
 		}
 	})
 	meter := provider.Meter("test")
-	tracer := tracenoop.NewTracerProvider().Tracer("test")
+	tracer := sdktrace.NewTracerProvider().Tracer("test")
 	metrics, err := tripmetrics.New(meter, trips, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	creator := create.New(trips, triphistory.New(pool, queryTimeout), processedcommand.New(queryTimeout),
 		postgres.NewTxManager(pool, queryTimeout), tracer, logger, metrics)
-	consumer, err := New(ctx, cfg, creator, pub, tracer, meter, logger)
+	consumer, err := New(ctx, cfg, creator, sender, tracer, meter, logger)
 	if err != nil {
 		t.Fatal(err)
 	}

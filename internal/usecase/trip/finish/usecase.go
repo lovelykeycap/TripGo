@@ -20,7 +20,7 @@ type Usecase struct {
 	tracer      trace.Tracer
 	logger      *slog.Logger
 	metrics     tripMetrics
-	publisher   tripCompletedPublisher
+	outboxRepo  outboxRepository
 	stream      positionStream
 }
 
@@ -31,7 +31,7 @@ func New(
 	tracer trace.Tracer,
 	logger *slog.Logger,
 	metrics tripMetrics,
-	publisher tripCompletedPublisher,
+	outboxRepo outboxRepository,
 	stream positionStream,
 ) *Usecase {
 	return &Usecase{
@@ -41,7 +41,7 @@ func New(
 		tracer:      tracer,
 		logger:      logger,
 		metrics:     metrics,
-		publisher:   publisher,
+		outboxRepo:  outboxRepo,
 		stream:      stream,
 	}
 }
@@ -75,9 +75,6 @@ func (s *Usecase) Finish(ctx context.Context, id uuid.UUID) (domaintrip.Trip, er
 	}
 	s.metrics.RecordCompleted(ctx)
 	s.logger.InfoContext(ctx, "trip completed", "trip_id", result.ID)
-	if err := s.publisher.PublishTripCompleted(ctx, result); err != nil {
-		s.logger.ErrorContext(ctx, "failed to publish trip.completed", "trip_id", result.ID, "error", err)
-	}
 	return result, nil
 }
 
@@ -92,7 +89,10 @@ func (s *Usecase) store(ctx context.Context, result domaintrip.Trip, change doma
 		if err := s.tripRepo.Finish(txCtx, result); err != nil {
 			return err
 		}
-		return s.historyRepo.Add(txCtx, change)
+		if err := s.historyRepo.Add(txCtx, change); err != nil {
+			return err
+		}
+		return s.outboxRepo.AddTripCompleted(txCtx, result)
 	}); err != nil {
 		return err
 	}

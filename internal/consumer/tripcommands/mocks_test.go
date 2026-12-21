@@ -58,40 +58,40 @@ func (mr *MocktripCreatorMockRecorder) CreateFromCommand(ctx, commandID, input a
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateFromCommand", reflect.TypeOf((*MocktripCreator)(nil).CreateFromCommand), ctx, commandID, input)
 }
 
-// Mockpublisher is a mock of publisher interface.
-type Mockpublisher struct {
+// Mockproducer is a mock of producer interface.
+type Mockproducer struct {
 	ctrl     *gomock.Controller
-	recorder *MockpublisherMockRecorder
+	recorder *MockproducerMockRecorder
 	isgomock struct{}
 }
 
-// MockpublisherMockRecorder is the mock recorder for Mockpublisher.
-type MockpublisherMockRecorder struct {
-	mock *Mockpublisher
+// MockproducerMockRecorder is the mock recorder for Mockproducer.
+type MockproducerMockRecorder struct {
+	mock *Mockproducer
 }
 
-// NewMockpublisher creates a new mock instance.
-func NewMockpublisher(ctrl *gomock.Controller) *Mockpublisher {
-	mock := &Mockpublisher{ctrl: ctrl}
-	mock.recorder = &MockpublisherMockRecorder{mock}
+// NewMockproducer creates a new mock instance.
+func NewMockproducer(ctrl *gomock.Controller) *Mockproducer {
+	mock := &Mockproducer{ctrl: ctrl}
+	mock.recorder = &MockproducerMockRecorder{mock}
 	return mock
 }
 
 // EXPECT returns an object that allows the caller to indicate expected use.
-func (m *Mockpublisher) EXPECT() *MockpublisherMockRecorder {
+func (m *Mockproducer) EXPECT() *MockproducerMockRecorder {
 	return m.recorder
 }
 
-// Publish mocks base method.
-func (m *Mockpublisher) Publish(ctx context.Context, record *kgo.Record) error {
+// Send mocks base method.
+func (m *Mockproducer) Send(ctx context.Context, record *kgo.Record) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Publish", ctx, record)
+	ret := m.ctrl.Call(m, "Send", ctx, record)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// Publish indicates an expected call of Publish.
-func (mr *MockpublisherMockRecorder) Publish(ctx, record any) *gomock.Call {
+// Send indicates an expected call of Send.
+func (mr *MockproducerMockRecorder) Send(ctx, record any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Publish", reflect.TypeOf((*Mockpublisher)(nil).Publish), ctx, record)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Send", reflect.TypeOf((*Mockproducer)(nil).Send), ctx, record)
 }

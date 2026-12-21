@@ -27,8 +27,8 @@ type tripMetrics interface {
 	RecordCompleted(ctx context.Context)
 }
 
-type tripCompletedPublisher interface {
-	PublishTripCompleted(ctx context.Context, trip domaintrip.Trip) error
+type outboxRepository interface {
+	AddTripCompleted(ctx context.Context, trip domaintrip.Trip) error
 }
 
 type positionStream interface {

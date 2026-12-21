@@ -27,14 +27,24 @@ type Config struct {
 	DatabaseConnectTimeout  time.Duration
 	DatabaseQueryTimeout    time.Duration
 
-	PositionCheckInterval      time.Duration
-	PositionStaleAfter         time.Duration
-	PositionWorkers            int32
-	PositionQueueSize          int32
-	PushGRPCAddr               string
-	PushRequestTimeout         time.Duration
-	WatchPositionsBufferSize   int32
-	WatchPositionsWriteTimeout time.Duration
+	PositionCheckInterval       time.Duration
+	PositionStaleAfter          time.Duration
+	PositionWorkers             int32
+	PositionQueueSize           int32
+	PushGRPCAddr                string
+	PushRequestTimeout          time.Duration
+	PushRetryMaxAttempts        int32
+	PushBackoffInitial          time.Duration
+	PushBackoffMax              time.Duration
+	PushBackoffMultiplier       float64
+	PushBackoffJitter           float64
+	PushRateLimitRPS            int32
+	PushRateLimitBurst          int32
+	PushBreakerFailureThreshold int32
+	PushBreakerOpenTimeout      time.Duration
+	PushBreakerSuccessThreshold int32
+	WatchPositionsBufferSize    int32
+	WatchPositionsWriteTimeout  time.Duration
 
 	BrokerBrokers        []string
 	TripEventsTopic      string
@@ -46,6 +56,9 @@ type Config struct {
 	BrokerCommitTimeout  time.Duration
 	BrokerFetchMaxWait   time.Duration
 	BrokerLagTimeout     time.Duration
+
+	OutboxPollInterval time.Duration
+	OutboxBatchSize    int32
 }
 
 func Load() (Config, error) {
@@ -130,7 +143,18 @@ func Load() (Config, error) {
 	if err := cfg.loadPositionConfig(); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.loadRetryConfig(); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.loadBrokerConfig(); err != nil {
+		return Config{}, err
+	}
+	cfg.OutboxPollInterval, err = durationEnv("OUTBOX_POLL_INTERVAL")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.OutboxBatchSize, err = positiveInt32Env("OUTBOX_BATCH_SIZE")
+	if err != nil {
 		return Config{}, err
 	}
 
