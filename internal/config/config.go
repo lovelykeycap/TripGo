@@ -12,6 +12,7 @@ import (
 
 type Config struct {
 	HTTPAddr              string
+	GRPCAddr              string
 	LogLevel              slog.Level
 	ShutdownTimeout       time.Duration
 	HTTPReadTimeout       time.Duration
@@ -26,12 +27,38 @@ type Config struct {
 	DatabaseConnectTimeout  time.Duration
 	DatabaseQueryTimeout    time.Duration
 
-	PositionCheckInterval time.Duration
-	PositionStaleAfter    time.Duration
-	PositionWorkers       int32
-	PositionQueueSize     int32
-	PushHTTPURL           string
-	PushRequestTimeout    time.Duration
+	PositionCheckInterval       time.Duration
+	PositionStaleAfter          time.Duration
+	PositionWorkers             int32
+	PositionQueueSize           int32
+	PushGRPCAddr                string
+	PushRequestTimeout          time.Duration
+	PushRetryMaxAttempts        int32
+	PushBackoffInitial          time.Duration
+	PushBackoffMax              time.Duration
+	PushBackoffMultiplier       float64
+	PushBackoffJitter           float64
+	PushRateLimitRPS            int32
+	PushRateLimitBurst          int32
+	PushBreakerFailureThreshold int32
+	PushBreakerOpenTimeout      time.Duration
+	PushBreakerSuccessThreshold int32
+	WatchPositionsBufferSize    int32
+	WatchPositionsWriteTimeout  time.Duration
+
+	BrokerBrokers        []string
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
+	ConsumerWorkers      int32
+	BrokerPublishTimeout time.Duration
+	BrokerCommitTimeout  time.Duration
+	BrokerFetchMaxWait   time.Duration
+	BrokerLagTimeout     time.Duration
+
+	OutboxPollInterval time.Duration
+	OutboxBatchSize    int32
 }
 
 func Load() (Config, error) {
@@ -39,6 +66,10 @@ func Load() (Config, error) {
 	var err error
 
 	cfg.HTTPAddr, err = requiredEnv("HTTP_ADDR")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.GRPCAddr, err = requiredEnv("GRPC_ADDR")
 	if err != nil {
 		return Config{}, err
 	}
@@ -110,6 +141,20 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.loadPositionConfig(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadRetryConfig(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadBrokerConfig(); err != nil {
+		return Config{}, err
+	}
+	cfg.OutboxPollInterval, err = durationEnv("OUTBOX_POLL_INTERVAL")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.OutboxBatchSize, err = positiveInt32Env("OUTBOX_BATCH_SIZE")
+	if err != nil {
 		return Config{}, err
 	}
 

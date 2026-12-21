@@ -5,6 +5,8 @@ package create
 import (
 	"context"
 
+	"github.com/google/uuid"
+
 	domaintrip "github.com/lovelykeycap/TripGo/internal/domain/trip"
 )
 
@@ -14,6 +16,11 @@ type tripRepository interface {
 
 type tripHistoryRepository interface {
 	Add(ctx context.Context, change domaintrip.StatusChange) error
+}
+
+type processedCommandRepository interface {
+	LockAndCheck(ctx context.Context, commandID uuid.UUID) (bool, error)
+	Add(ctx context.Context, commandID, tripID uuid.UUID) error
 }
 
 type txManager interface {

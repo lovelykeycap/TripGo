@@ -13,6 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 
+	uuid "github.com/google/uuid"
 	trip "github.com/lovelykeycap/TripGo/internal/domain/trip"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -91,6 +92,59 @@ func (m *MocktripHistoryRepository) Add(ctx context.Context, change trip.StatusC
 func (mr *MocktripHistoryRepositoryMockRecorder) Add(ctx, change any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Add", reflect.TypeOf((*MocktripHistoryRepository)(nil).Add), ctx, change)
+}
+
+// MockprocessedCommandRepository is a mock of processedCommandRepository interface.
+type MockprocessedCommandRepository struct {
+	ctrl     *gomock.Controller
+	recorder *MockprocessedCommandRepositoryMockRecorder
+	isgomock struct{}
+}
+
+// MockprocessedCommandRepositoryMockRecorder is the mock recorder for MockprocessedCommandRepository.
+type MockprocessedCommandRepositoryMockRecorder struct {
+	mock *MockprocessedCommandRepository
+}
+
+// NewMockprocessedCommandRepository creates a new mock instance.
+func NewMockprocessedCommandRepository(ctrl *gomock.Controller) *MockprocessedCommandRepository {
+	mock := &MockprocessedCommandRepository{ctrl: ctrl}
+	mock.recorder = &MockprocessedCommandRepositoryMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockprocessedCommandRepository) EXPECT() *MockprocessedCommandRepositoryMockRecorder {
+	return m.recorder
+}
+
+// Add mocks base method.
+func (m *MockprocessedCommandRepository) Add(ctx context.Context, commandID, tripID uuid.UUID) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Add", ctx, commandID, tripID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Add indicates an expected call of Add.
+func (mr *MockprocessedCommandRepositoryMockRecorder) Add(ctx, commandID, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Add", reflect.TypeOf((*MockprocessedCommandRepository)(nil).Add), ctx, commandID, tripID)
+}
+
+// LockAndCheck mocks base method.
+func (m *MockprocessedCommandRepository) LockAndCheck(ctx context.Context, commandID uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LockAndCheck", ctx, commandID)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LockAndCheck indicates an expected call of LockAndCheck.
+func (mr *MockprocessedCommandRepositoryMockRecorder) LockAndCheck(ctx, commandID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockAndCheck", reflect.TypeOf((*MockprocessedCommandRepository)(nil).LockAndCheck), ctx, commandID)
 }
 
 // MocktxManager is a mock of txManager interface.

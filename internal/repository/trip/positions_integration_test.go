@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	domaintrip "github.com/lovelykeycap/TripGo/internal/domain/trip"
+	"github.com/lovelykeycap/TripGo/internal/infra/positionstream"
 	"github.com/lovelykeycap/TripGo/internal/infra/postgres"
 	triprepo "github.com/lovelykeycap/TripGo/internal/repository/trip"
 	"github.com/lovelykeycap/TripGo/internal/repository/tripposition"
@@ -113,11 +114,17 @@ func TestIntegrationPositionCreate(t *testing.T) {
 	clock := databaseTime(t, pool)
 	now := func() time.Time { return clock }
 	effects := &positionEffects{}
-	uc := create.New(trips, positions, tx, tracer, effects, effects, now)
+	stream := positionstream.New(2)
+	uc := create.New(trips, positions, tx, tracer, effects, effects, stream, now)
 	trip := newTrip(t, pool)
 	if err := trips.Create(t.Context(), trip); err != nil {
 		t.Fatal(err)
 	}
+	sub, err := stream.Subscribe(t.Context(), trip.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
 
 	input := create.Input{TripID: trip.ID, Coordinates: trip.StartPoint, RecordedAt: clock.Add(-time.Second)}
 	recent, err := uc.Create(t.Context(), input)
@@ -139,7 +146,7 @@ func TestIntegrationPositionCreate(t *testing.T) {
 		}
 		return written, writeAborted
 	})
-	failingUsecase := create.New(trips, failing, tx, tracer, effects, effects, now)
+	failingUsecase := create.New(trips, failing, tx, tracer, effects, effects, stream, now)
 	committedAt := clock
 	clock = clock.Add(time.Second)
 	input.RecordedAt = clock
@@ -149,6 +156,21 @@ func TestIntegrationPositionCreate(t *testing.T) {
 	assertPositionState(t, trips, positions, trip.ID, committedAt, recent.RecordedAt, []domaintrip.Position{late, recent})
 	if effects.saves != 2 || !slices.Equal(effects.removed, []uuid.UUID{trip.ID, trip.ID}) {
 		t.Errorf("effects after commits and rollback: saves = %d, cancellations = %v", effects.saves, effects.removed)
+	}
+	for _, want := range []domaintrip.Position{recent, late} {
+		select {
+		case got := <-sub.Positions:
+			if got != want {
+				t.Errorf("streamed position = %+v, want %+v", got, want)
+			}
+		default:
+			t.Fatal("committed position was not published")
+		}
+	}
+	select {
+	case got := <-sub.Positions:
+		t.Errorf("rolled back position was published: %+v", got)
+	default:
 	}
 }
 

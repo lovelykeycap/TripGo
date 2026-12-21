@@ -20,6 +20,8 @@ type Usecase struct {
 	tracer      trace.Tracer
 	logger      *slog.Logger
 	metrics     tripMetrics
+	outboxRepo  outboxRepository
+	stream      positionStream
 }
 
 func New(
@@ -29,6 +31,8 @@ func New(
 	tracer trace.Tracer,
 	logger *slog.Logger,
 	metrics tripMetrics,
+	outboxRepo outboxRepository,
+	stream positionStream,
 ) *Usecase {
 	return &Usecase{
 		tripRepo:    tripRepo,
@@ -37,6 +41,8 @@ func New(
 		tracer:      tracer,
 		logger:      logger,
 		metrics:     metrics,
+		outboxRepo:  outboxRepo,
+		stream:      stream,
 	}
 }
 
@@ -63,17 +69,33 @@ func (s *Usecase) Finish(ctx context.Context, id uuid.UUID) (domaintrip.Trip, er
 		ChangedAt:  finishedAt,
 	}
 
-	err = s.txManager.Do(ctx, func(txCtx context.Context) error {
-		if err := s.tripRepo.Finish(txCtx, result); err != nil {
-			return err
-		}
-		return s.historyRepo.Add(txCtx, change)
-	})
-	if err != nil {
+	if err := s.store(ctx, result, change); err != nil {
 		tracing.RecordError(span, err)
 		return domaintrip.Trip{}, fmt.Errorf("finish trip: %w", err)
 	}
 	s.metrics.RecordCompleted(ctx)
 	s.logger.InfoContext(ctx, "trip completed", "trip_id", result.ID)
 	return result, nil
+}
+
+func (s *Usecase) store(ctx context.Context, result domaintrip.Trip, change domaintrip.StatusChange) error {
+	unlock, err := s.stream.Lock(ctx, result.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if err := s.txManager.Do(ctx, func(txCtx context.Context) error {
+		if err := s.tripRepo.Finish(txCtx, result); err != nil {
+			return err
+		}
+		if err := s.historyRepo.Add(txCtx, change); err != nil {
+			return err
+		}
+		return s.outboxRepo.AddTripCompleted(txCtx, result)
+	}); err != nil {
+		return err
+	}
+	s.stream.Finish(result.ID)
+	return nil
 }

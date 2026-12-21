@@ -26,3 +26,12 @@ type txManager interface {
 type tripMetrics interface {
 	RecordCompleted(ctx context.Context)
 }
+
+type outboxRepository interface {
+	AddTripCompleted(ctx context.Context, trip domaintrip.Trip) error
+}
+
+type positionStream interface {
+	Lock(ctx context.Context, tripID uuid.UUID) (func(), error)
+	Finish(tripID uuid.UUID)
+}

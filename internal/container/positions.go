@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -35,19 +36,19 @@ func (p positionRuntime) start(rootCtx context.Context) func(context.Context) er
 
 	return func(ctx context.Context) error {
 		defer cancelWorkers()
-		defer p.gateway.Close()
 
 		cancelScanner()
 		<-scannerDone
 		p.workers.CloseQueue()
 
+		var drainErr error
 		select {
 		case <-workersDone:
-			return nil
 		case <-ctx.Done():
 			cancelWorkers()
 			<-workersDone
-			return fmt.Errorf("drain position requests: %w", ctx.Err())
+			drainErr = fmt.Errorf("drain position requests: %w", ctx.Err())
 		}
+		return errors.Join(drainErr, p.gateway.Close())
 	}
 }

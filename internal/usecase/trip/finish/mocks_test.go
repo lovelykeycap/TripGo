@@ -182,3 +182,92 @@ func (mr *MocktripMetricsMockRecorder) RecordCompleted(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecordCompleted", reflect.TypeOf((*MocktripMetrics)(nil).RecordCompleted), ctx)
 }
+
+// MockoutboxRepository is a mock of outboxRepository interface.
+type MockoutboxRepository struct {
+	ctrl     *gomock.Controller
+	recorder *MockoutboxRepositoryMockRecorder
+	isgomock struct{}
+}
+
+// MockoutboxRepositoryMockRecorder is the mock recorder for MockoutboxRepository.
+type MockoutboxRepositoryMockRecorder struct {
+	mock *MockoutboxRepository
+}
+
+// NewMockoutboxRepository creates a new mock instance.
+func NewMockoutboxRepository(ctrl *gomock.Controller) *MockoutboxRepository {
+	mock := &MockoutboxRepository{ctrl: ctrl}
+	mock.recorder = &MockoutboxRepositoryMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockoutboxRepository) EXPECT() *MockoutboxRepositoryMockRecorder {
+	return m.recorder
+}
+
+// AddTripCompleted mocks base method.
+func (m *MockoutboxRepository) AddTripCompleted(ctx context.Context, arg1 trip.Trip) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddTripCompleted", ctx, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AddTripCompleted indicates an expected call of AddTripCompleted.
+func (mr *MockoutboxRepositoryMockRecorder) AddTripCompleted(ctx, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddTripCompleted", reflect.TypeOf((*MockoutboxRepository)(nil).AddTripCompleted), ctx, arg1)
+}
+
+// MockpositionStream is a mock of positionStream interface.
+type MockpositionStream struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionStreamMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionStreamMockRecorder is the mock recorder for MockpositionStream.
+type MockpositionStreamMockRecorder struct {
+	mock *MockpositionStream
+}
+
+// NewMockpositionStream creates a new mock instance.
+func NewMockpositionStream(ctrl *gomock.Controller) *MockpositionStream {
+	mock := &MockpositionStream{ctrl: ctrl}
+	mock.recorder = &MockpositionStreamMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionStream) EXPECT() *MockpositionStreamMockRecorder {
+	return m.recorder
+}
+
+// Finish mocks base method.
+func (m *MockpositionStream) Finish(tripID uuid.UUID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Finish", tripID)
+}
+
+// Finish indicates an expected call of Finish.
+func (mr *MockpositionStreamMockRecorder) Finish(tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Finish", reflect.TypeOf((*MockpositionStream)(nil).Finish), tripID)
+}
+
+// Lock mocks base method.
+func (m *MockpositionStream) Lock(ctx context.Context, tripID uuid.UUID) (func(), error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Lock", ctx, tripID)
+	ret0, _ := ret[0].(func())
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Lock indicates an expected call of Lock.
+func (mr *MockpositionStreamMockRecorder) Lock(ctx, tripID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Lock", reflect.TypeOf((*MockpositionStream)(nil).Lock), ctx, tripID)
+}
